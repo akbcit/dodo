@@ -1,0 +1,593 @@
+#!/usr/bin/env node
+process.noDeprecation = true;
+// dodo - Interactive two-tier AI coding agent
+// Routes: design → Claude Code (paid), execution → OpenCode (free)
+// Session memory, full transparency logging
+
+const readline = require("readline");
+const { execSync, spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+// ── Paths ──
+const DODO_HOME = path.join(process.env.HOME || process.env.USERPROFILE, ".dodo");
+const SESSIONS_DIR = path.join(DODO_HOME, "sessions");
+const MEMORY_FILE = path.join(DODO_HOME, "memory.json");
+const LOG_FILE = path.join(DODO_HOME, "dodo.log");
+
+fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+
+// ── Colors ──
+const c = {
+  r: "\x1b[0;31m", g: "\x1b[0;32m", y: "\x1b[1;33m",
+  b: "\x1b[0;34m", m: "\x1b[0;35m", c: "\x1b[0;36m",
+  w: "\x1b[1;37m", dim: "\x1b[2m", reset: "\x1b[0m",
+};
+
+// ── Logging ──
+function ts() {
+  return new Date().toLocaleTimeString("en-US", { hour12: false });
+}
+
+function log(level, color, msg) {
+  const padded = level.padEnd(9);
+  process.stdout.write(`${c.dim}[${ts()}]${c.reset} ${color}[${padded}]${c.reset} ${msg}\n`);
+  fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] [${level}] ${msg}\n`);
+}
+
+const logRoute  = (m) => log("ROUTER", c.y, m);
+const logDesign = (m) => log("DESIGN", c.m, m);
+const logExec   = (m) => log("EXECUTE", c.g, m);
+const logInfo   = (m) => log("INFO", c.c, m);
+const logCost   = (m) => log("COST", c.b, m);
+const logMem    = (m) => log("MEMORY", c.c, m);
+const logErr    = (m) => log("ERROR", c.r, m);
+
+// ── Session Memory ──
+class Session {
+  constructor(id) {
+    this.id = id || crypto.randomBytes(4).toString("hex");
+    this.file = path.join(SESSIONS_DIR, `${this.id}.json`);
+    this.cwd = process.cwd();
+    this.startedAt = new Date().toISOString();
+    this.messages = [];
+    this.summary = "";
+    this.tokensSaved = 0;
+    this.opencodeCallCount = 0; // track if we need --continue
+    this.load();
+  }
+
+  load() {
+    if (fs.existsSync(this.file)) {
+      const data = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      this.messages = data.messages || [];
+      this.summary = data.summary || "";
+      this.cwd = data.cwd || this.cwd;
+      this.startedAt = data.startedAt || this.startedAt;
+      this.tokensSaved = data.tokensSaved || 0;
+    }
+  }
+
+  save() {
+    fs.writeFileSync(this.file, JSON.stringify({
+      id: this.id,
+      cwd: this.cwd,
+      startedAt: this.startedAt,
+      lastActive: new Date().toISOString(),
+      messageCount: this.messages.length,
+      summary: this.summary,
+      tokensSaved: this.tokensSaved,
+      messages: this.messages,
+    }, null, 2));
+  }
+
+  add(role, content, tier, model) {
+    this.messages.push({ role, content, tier, model, ts: new Date().toISOString() });
+    // Compress: keep last 20 messages full, summarize older ones
+    if (this.messages.length > 30) {
+      this.compress();
+    }
+    this.save();
+  }
+
+  compress() {
+    const old = this.messages.splice(0, this.messages.length - 20);
+    const oldText = old.map(m => `[${m.role}] ${m.content.slice(0, 100)}`).join("\n");
+    this.summary += `\n--- Compressed ${old.length} messages ---\n${oldText}\n`;
+    this.tokensSaved += old.reduce((a, m) => a + m.content.length, 0);
+    logMem(`Compressed ${old.length} old messages to save tokens`);
+  }
+
+  // Build context for the AI: summary + recent messages
+  getContext() {
+    let ctx = "";
+    if (this.summary) {
+      ctx += `[Earlier summary]\n${this.summary}\n\n`;
+    }
+    const recent = this.messages.slice(-8);
+    if (recent.length > 0) {
+      for (const m of recent) {
+        if (m.role === "user") {
+          ctx += `User: ${m.content}\n`;
+        } else {
+          // Trim assistant responses to last 200 chars to save tokens
+          const short = m.content.length > 200 ? "..." + m.content.slice(-200) : m.content;
+          ctx += `Assistant: ${short}\n`;
+        }
+      }
+    }
+    return ctx;
+  }
+}
+
+// ── Global Memory (persists across sessions) ──
+class Memory {
+  constructor() {
+    this.file = MEMORY_FILE;
+    this.data = { facts: [], preferences: [] };
+    this.load();
+  }
+
+  load() {
+    if (fs.existsSync(this.file)) {
+      this.data = JSON.parse(fs.readFileSync(this.file, "utf8"));
+    }
+  }
+
+  save() {
+    fs.writeFileSync(this.file, JSON.stringify(this.data, null, 2));
+  }
+
+  addFact(fact) {
+    if (!this.data.facts.includes(fact)) {
+      this.data.facts.push(fact);
+      this.save();
+      logMem(`Stored: ${fact.slice(0, 60)}...`);
+    }
+  }
+
+  getRelevant() {
+    return this.data.facts.slice(-10).join("\n");
+  }
+}
+
+// ── Task Classification ──
+// Two axes: TYPE (design vs execute) and COMPLEXITY (simple vs complex)
+// Result tiers: design (Claude), execute (free), execute-hard (smart free), hybrid
+
+const DESIGN_PATTERNS = [
+  /\b(design|architect|plan)\b/i,
+  /\b(strategy|review|security.?audit)\b/i,
+  /\b(trade.?off|compare.?approach|system.?design)\b/i,
+  /\b(evaluate|assess|critique)\b/i,
+  /\b(should\s+i|which\s+approach|pros\s+and\s+cons|best\s+practice)\b/i,
+  /\b(api\s+design|schema\s+design|database\s+design)\b/i,
+  /\b(refactor\s+plan|migration\s+plan)\b/i,
+];
+
+const EXEC_PATTERNS = [
+  /\b(create|write|add|implement|fix|build)\b/i,
+  /\b(edit|modify|delete|remove|rename|move)\b/i,
+  /\b(install|setup|configure|run|deploy|migrate)\b/i,
+  /\b(generate|scaffold|boilerplate|format|lint)\b/i,
+  /\b(test|refactor\s+this|change\s+this|update)\b/i,
+];
+
+// Complexity signals — things that make a task harder
+const COMPLEX_PATTERNS = [
+  /\b(entire|whole|all files|full|codebase|every)\b/i,       // scope
+  /\b(refactor|rewrite|convert|migrate|overhaul)\b/i,        // transformation
+  /\b(debug|troubleshoot|figure out|investigate)\b/i,         // reasoning
+  /\b(optimize|performance|memory leak|race condition)\b/i,   // hard problems
+  /\b(security|vulnerability|injection|auth)\b/i,             // security-sensitive
+  /\b(integrate|connect|orchestrate|coordinate)\b/i,          // multi-system
+  /\b(concurrent|async|parallel|distributed)\b/i,             // concurrency
+  /\b(complex|advanced|sophisticated|tricky|subtle)\b/i,      // explicit complexity
+  /\bmulti.?(file|step|service|module|component)\b/i,         // multi-scope
+  /\b(typescript|type.?safe|generic|polymorphi)/i,            // type-heavy
+];
+
+// Simplicity signals — things that make a task trivial
+const SIMPLE_PATTERNS = [
+  /\b(hello world|simple|basic|trivial|quick)\b/i,
+  /\b(just|only|single|one file|one function)\b/i,
+  /\b(print|log|echo|console\.log)\b/i,
+  /\b(rename|delete|remove|move)\b/i,
+  /\b(boilerplate|scaffold|template|starter)\b/i,
+];
+
+function classify(task) {
+  let dScore = DESIGN_PATTERNS.reduce((s, p) => s + (p.test(task) ? 1 : 0), 0);
+  let eScore = EXEC_PATTERNS.reduce((s, p) => s + (p.test(task) ? 1 : 0), 0);
+  let complexity = COMPLEX_PATTERNS.reduce((s, p) => s + (p.test(task) ? 1 : 0), 0);
+  let simplicity = SIMPLE_PATTERNS.reduce((s, p) => s + (p.test(task) ? 1 : 0), 0);
+
+  // Net complexity: positive = complex, negative = simple
+  const netComplexity = complexity - simplicity;
+
+  // Long prompts (>150 chars) are usually more complex
+  if (task.length > 150) complexity++;
+  if (task.length > 300) complexity++;
+
+  if (dScore > 0 && eScore > 0) return "hybrid";
+  if (dScore > 0) return "design";
+  if (netComplexity >= 2) return "execute-hard";
+  return "execute";
+}
+
+// ── Run a CLI tool and stream output ──
+function runTool(cmd, args, prefix, color) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      cwd: process.cwd(),
+      env: process.env,
+      shell: true,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    // Close stdin so the child doesn't wait for input
+    child.stdin.end();
+
+    let output = "";
+
+    child.stdout.on("data", (data) => {
+      const text = data.toString();
+      output += text;
+      for (const line of text.split("\n")) {
+        if (line.trim()) {
+          process.stdout.write(`${color}│ ${prefix}${c.reset} ${line}\n`);
+        }
+      }
+    });
+
+    child.stderr.on("data", (data) => {
+      const text = data.toString();
+      // Skip node deprecation warnings
+      if (text.includes("DeprecationWarning")) return;
+      output += text;
+      for (const line of text.split("\n")) {
+        if (line.trim()) {
+          process.stdout.write(`${color}│ ${prefix}${c.reset} ${line}\n`);
+        }
+      }
+    });
+
+    child.on("close", (code) => {
+      resolve(output.trim());
+    });
+
+    child.on("error", (err) => {
+      logErr(`Failed to run ${cmd}: ${err.message}`);
+      reject(err);
+    });
+  });
+}
+
+// ── Show banner ──
+function banner(tier) {
+  const banners = {
+    design: [
+      `${c.m}╔═══════════════════════════════════════════════╗${c.reset}`,
+      `${c.m}║  ROUTING → Claude Code (Design)    cost: paid ║${c.reset}`,
+      `${c.m}╚═══════════════════════════════════════════════╝${c.reset}`,
+    ],
+    execute: [
+      `${c.g}╔═══════════════════════════════════════════════╗${c.reset}`,
+      `${c.g}║  ROUTING → OpenCode (Execute)      cost: FREE ║${c.reset}`,
+      `${c.g}╚═══════════════════════════════════════════════╝${c.reset}`,
+    ],
+    "execute-hard": [
+      `${c.c}╔═══════════════════════════════════════════════╗${c.reset}`,
+      `${c.c}║  ROUTING → OpenCode (Complex)   cost: FREE+   ║${c.reset}`,
+      `${c.c}║  Using stronger free model for hard task       ║${c.reset}`,
+      `${c.c}╚═══════════════════════════════════════════════╝${c.reset}`,
+    ],
+    hybrid: [
+      `${c.y}╔═══════════════════════════════════════════════╗${c.reset}`,
+      `${c.y}║  ROUTING → Claude designs → OpenCode executes ║${c.reset}`,
+      `${c.y}╚═══════════════════════════════════════════════╝${c.reset}`,
+    ],
+  };
+  console.log();
+  banners[tier].forEach((l) => console.log(l));
+  console.log();
+}
+
+// ── Stats ──
+function showStats() {
+  const files = fs.readdirSync(SESSIONS_DIR).filter(f => f.endsWith(".json"));
+  let totalMsgs = 0, free = 0, paid = 0;
+  for (const f of files) {
+    const data = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), "utf8"));
+    for (const m of (data.messages || [])) {
+      if (m.role === "assistant") {
+        totalMsgs++;
+        if (m.tier === "execute" || m.tier === "execute-hard") free++;
+        else paid++;
+      }
+    }
+  }
+  console.log();
+  console.log(`${c.w}dodo stats${c.reset}`);
+  console.log(`  Sessions:       ${files.length}`);
+  console.log(`  Total responses: ${totalMsgs}`);
+  console.log(`  ${c.g}Free (OpenCode):  ${free}${c.reset}`);
+  console.log(`  ${c.m}Paid (Claude):    ${paid}${c.reset}`);
+  if (totalMsgs > 0) {
+    console.log(`  Free ratio:     ${c.g}${Math.round(free * 100 / totalMsgs)}%${c.reset}`);
+  }
+  console.log();
+}
+
+// ── Handle a single user message ──
+async function handleMessage(input, session, memory, forceOverride) {
+  const trimmed = input.trim();
+
+  // Meta commands
+  if (trimmed === "/stats") { showStats(); return; }
+  if (trimmed === "/log") {
+    if (fs.existsSync(LOG_FILE)) console.log(fs.readFileSync(LOG_FILE, "utf8"));
+    else console.log("No log yet.");
+    return;
+  }
+  if (trimmed === "/session") {
+    console.log(`\n${c.w}Session:${c.reset} ${session.id}`);
+    console.log(`Messages: ${session.messages.length}`);
+    console.log(`Started: ${session.startedAt}`);
+    if (session.summary) console.log(`Has compressed history: yes`);
+    console.log();
+    return;
+  }
+  if (trimmed === "/memory") {
+    console.log(`\n${c.w}Stored facts:${c.reset}`);
+    memory.data.facts.forEach((f, i) => console.log(`  ${i + 1}. ${f}`));
+    console.log();
+    return;
+  }
+  if (trimmed.startsWith("/remember ")) {
+    memory.addFact(trimmed.slice(10));
+    return;
+  }
+  if (trimmed === "/help") {
+    console.log(`
+${c.w}dodo commands:${c.reset}
+  /stats          Usage statistics
+  /log            View session log
+  /session        Current session info
+  /memory         View stored facts
+  /remember X     Store a fact for future sessions
+  /design X       Force route to Claude Code
+  /exec X         Force route to OpenCode
+  /help           This help
+  Ctrl+C          Exit
+`);
+    return;
+  }
+
+  // Force tier via slash commands
+  let tier;
+  let task = trimmed;
+  if (forceOverride) {
+    tier = forceOverride;
+  } else if (trimmed.startsWith("/design ")) {
+    tier = "design"; task = trimmed.slice(8);
+  } else if (trimmed.startsWith("/exec ")) {
+    tier = "execute"; task = trimmed.slice(6);
+  } else {
+    tier = classify(task);
+  }
+
+  // Log routing
+  logRoute(`Classifying: "${task.slice(0, 60)}${task.length > 60 ? '...' : ''}"`);
+  logRoute(`→ ${tier.toUpperCase()}`);
+  banner(tier);
+
+  // OpenCode reads the codebase for context itself.
+  // Session memory is kept for dodo's routing, not passed as prompt bloat.
+  const fullPrompt = task;
+
+  // Save user message
+  session.add("user", task, tier, "user");
+
+  let response = "";
+
+  // Pick the best available free model
+  const FREE_MODEL = process.env.DODO_FREE_MODEL || "opencode/deepseek-v4-flash-free";
+
+  if (tier === "design") {
+    logDesign("Sending to Claude Code...");
+    logCost("Estimated: ~$0.01-0.05");
+    response = await runTool("claude", [
+      "-p", fullPrompt,       "--system-prompt", "Respond directly and thoroughly to this design/architecture task. Do not ask clarifying questions — make reasonable assumptions and state them. Provide a complete, actionable answer."
+    ], "claude ", c.m);
+    logDesign("Done");
+
+  } else if (tier === "execute") {
+    logExec(`Sending to OpenCode (${FREE_MODEL} - FREE)...`);
+    logCost("Estimated: FREE");
+    const ocArgs = ["run", "-m", FREE_MODEL];
+    if (session.opencodeCallCount > 0) ocArgs.push("--continue");
+    ocArgs.push(fullPrompt);
+    response = await runTool("opencode", ocArgs, "opencode", c.g);
+    session.opencodeCallCount++;
+    logExec("Done");
+
+  } else if (tier === "execute-hard" || tier === "hybrid") {
+    // ── DIVIDE & CONQUER ──
+    // Step 1: Free model breaks the task into subtasks (FREE)
+    const HARD_MODEL = process.env.DODO_HARD_MODEL || "opencode/nemotron-3-ultra-free";
+    logRoute("DIVIDE & CONQUER — breaking task into subtasks (FREE)...");
+    logCost("Task breakdown: FREE");
+
+    const breakdownPrompt = `Break this task into small, independent subtasks. Output ONLY a JSON array of strings, each being one subtask. Keep each subtask small and concrete. No explanation, just the JSON array.
+
+Task: ${task}
+
+Example output format:
+["create the user model in models/user.js", "add login route in routes/auth.js", "write JWT middleware in middleware/auth.js"]`;
+
+    const rawBreakdown = await runTool("opencode", ["run", "-m", HARD_MODEL, breakdownPrompt], "planner", c.y);
+
+    // Parse subtasks from response
+    let subtasks = [];
+    try {
+      const jsonMatch = rawBreakdown.match(/\[[\s\S]*?\]/);
+      if (jsonMatch) {
+        subtasks = JSON.parse(jsonMatch[0]);
+      }
+    } catch (e) {
+      // Fallback: treat whole task as single subtask
+      logErr("Could not parse subtasks, falling back to single execution");
+    }
+
+    if (subtasks.length === 0) {
+      // Fallback: just run it with the stronger model
+      logExec(`Fallback → single execution with ${HARD_MODEL}`);
+      response = await runTool("opencode", ["run", "-m", HARD_MODEL, fullPrompt], "opencode", c.c);
+      logExec("Done");
+    } else {
+      // Step 2: Show the breakdown
+      console.log();
+      logRoute(`Split into ${subtasks.length} subtasks:`);
+      subtasks.forEach((st, i) => {
+        const subTier = classify(st);
+        const tierIcon = subTier === "design" ? `${c.m}■ DESIGN` : `${c.g}■ FREE`;
+        logRoute(`  ${i + 1}. ${tierIcon}${c.reset}  ${st}`);
+      });
+      console.log();
+
+      // Step 3: Execute each subtask, routed independently
+      const results = [];
+      for (let i = 0; i < subtasks.length; i++) {
+        const st = subtasks[i];
+        const subTier = classify(st);
+
+        console.log();
+        logRoute(`━━━ Subtask ${i + 1}/${subtasks.length} ━━━`);
+
+        if (subTier === "design") {
+          // Only subtasks that truly need design go to Claude
+          logDesign(`Subtask ${i + 1}: needs Claude (design)`);
+          logCost(`Subtask ${i + 1}: ~$0.01`);
+          const r = await runTool("claude", [
+            "-p", st,
+            "--system-prompt", "Respond directly. Provide a concise, actionable answer. No clarifying questions."
+          ], "claude ", c.m);
+          results.push(`[${i + 1}:design] ${r}`);
+        } else {
+          // Execution subtasks stay free
+          logExec(`Subtask ${i + 1}: OpenCode (FREE)`);
+          logCost(`Subtask ${i + 1}: FREE`);
+          const r = await runTool("opencode", ["run", "-m", FREE_MODEL, st], "opencode", c.g);
+          results.push(`[${i + 1}:free] ${r}`);
+        }
+      }
+
+      response = results.join("\n\n");
+      logRoute(`All ${subtasks.length} subtasks complete`);
+    }
+  }
+
+  // Save response
+  const modelUsed = tier === "execute" ? "deepseek-flash" : tier === "execute-hard" ? "nemotron-ultra" : "claude-opus";
+  session.add("assistant", response, tier, modelUsed);
+
+  logCost(`Run /stats to see usage breakdown`);
+}
+
+// ── Welcome ──
+function welcome(session) {
+  console.log(`
+${c.w}dodo${c.reset} ${c.dim}v1.0.0${c.reset}  ${c.dim}session: ${session.id}${c.reset}
+${c.dim}Two-tier AI: Claude designs (paid) · OpenCode executes (free)${c.reset}
+${c.dim}Type /help for commands${c.reset}
+${c.dim}cwd: ${process.cwd()}${c.reset}
+`);
+  if (session.messages.length > 0) {
+    logInfo(`Resumed session with ${session.messages.length} messages`);
+  }
+}
+
+// ── Main ──
+async function main() {
+  const args = process.argv.slice(2);
+
+  // One-shot mode: dodo "task"  or  dodo --exec "task"
+  let forceOverride = null;
+  let oneShotTask = null;
+
+  if (args.includes("--stats")) { showStats(); process.exit(0); }
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(`Usage: dodo                    Interactive session`);
+    console.log(`       dodo "task"             One-shot (auto-route)`);
+    console.log(`       dodo --exec "task"      One-shot (force free)`);
+    console.log(`       dodo --design "task"    One-shot (force Claude)`);
+    console.log(`       dodo --resume ID        Resume a session`);
+    console.log(`       dodo --stats            Show usage stats`);
+    process.exit(0);
+  }
+
+  // Parse flags
+  let resumeId = null;
+  const filtered = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--exec") forceOverride = "execute";
+    else if (args[i] === "--design") forceOverride = "design";
+    else if (args[i] === "--hybrid") forceOverride = "hybrid";
+    else if (args[i] === "--resume" && args[i + 1]) { resumeId = args[++i]; }
+    else filtered.push(args[i]);
+  }
+
+  if (filtered.length > 0) {
+    oneShotTask = filtered.join(" ");
+  }
+
+  const session = new Session(resumeId);
+  const memory = new Memory();
+
+  // One-shot mode
+  if (oneShotTask) {
+    await handleMessage(oneShotTask, session, memory, forceOverride);
+    process.exit(0);
+  }
+
+  // Interactive mode
+  welcome(session);
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: `${c.y}dodo>${c.reset} `,
+  });
+
+  rl.prompt();
+
+  rl.on("line", async (line) => {
+    const input = line.trim();
+    if (!input) { rl.prompt(); return; }
+    if (input === "exit" || input === "quit" || input === "/exit") {
+      logInfo("Session saved. Bye!");
+      process.exit(0);
+    }
+
+    try {
+      await handleMessage(input, session, memory, forceOverride);
+    } catch (err) {
+      logErr(err.message);
+    }
+
+    rl.prompt();
+  });
+
+  rl.on("close", () => {
+    logInfo("Session saved. Bye!");
+    process.exit(0);
+  });
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,0 +1,34 @@
+# Security: never commit secrets
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+secrets/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Node
+node_modules/
+
+# dodo generated
+.dodo_log
+.dodo_costs
+.ai_log
+.ai_costs
+__pycache__/
+.pytest_cache/
+
+# Claude
+.claude/
+
+# Test artifacts
+hello.txt
+fibonacci.py
+test_fibonacci.py
